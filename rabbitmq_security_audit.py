@@ -21,6 +21,10 @@ Contoh pemakaian:
         --output report.json --format json
 
     python3 rabbitmq_security_audit.py --host localhost --user guest --password guest
+
+    # Bandingkan versi broker dengan rilis stable terbaru di GitHub (butuh
+    # akses internet ke api.github.com dari mesin yang menjalankan tool ini)
+    python3 rabbitmq_security_audit.py --host localhost --user guest --password guest --check-latest
 """
 
 import argparse
@@ -28,6 +32,7 @@ import json
 import sys
 import re
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 try:
     import requests
@@ -37,6 +42,37 @@ except ImportError:
     sys.exit(1)
 
 requests.packages.urllib3.disable_warnings()  # noqa - untuk self-signed cert saat audit internal
+
+
+def normalize_host_port(host, port, use_tls):
+    """
+    Menangani kasus umum: pengguna menempelkan URL lengkap (mis. hasil copy-paste
+    dari address bar browser: 'http://1.2.3.4:15672/#/') ke flag --host, padahal
+    yang diharapkan hanya hostname/IP polos. Fungsi ini mendeteksi dan
+    mengoreksinya secara otomatis, lalu memberi tahu pengguna apa yang terjadi.
+    """
+    original_host, original_port, original_tls = host, port, use_tls
+    looks_like_url = "://" in host or host.startswith("//") or "/" in host or "#" in host
+
+    if looks_like_url:
+        candidate = host if "://" in host else f"//{host}"
+        parsed = urlparse(candidate)
+        if parsed.hostname:
+            host = parsed.hostname
+        if parsed.port:
+            port = parsed.port
+        if parsed.scheme == "https":
+            use_tls = True
+
+    if host != original_host or port != original_port or use_tls != original_tls:
+        print(
+            f"[!] --host tampak berisi URL lengkap ('{original_host}'), bukan hostname/IP polos.\n"
+            f"    Nilai ini otomatis dikoreksi menjadi: host='{host}', port={port}, use_tls={use_tls}.\n"
+            f"    Untuk menghindari peringatan ini, jalankan dengan --host {host} --port {port}"
+            f"{' --use-tls' if use_tls else ''} pada eksekusi berikutnya.\n",
+            file=sys.stderr,
+        )
+    return host, port, use_tls
 
 
 # ---------------------------------------------------------------------------
@@ -72,13 +108,53 @@ class CheckResult:
         }
 
 
+GITHUB_RELEASES_API = "https://api.github.com/repos/rabbitmq/rabbitmq-server/releases"
+
+
+def _parse_version_tuple(version_str):
+    """Ubah string versi (mis. '4.3.2' atau 'v4.3.2') menjadi tuple int untuk dibandingkan."""
+    cleaned = (version_str or "").strip().lstrip("vV")
+    parts = re.findall(r"\d+", cleaned)
+    if not parts:
+        return (0,)
+    return tuple(int(p) for p in parts[:3])
+
+
+def fetch_latest_rabbitmq_release(timeout=10):
+    """
+    Query GitHub Releases API untuk mendapatkan versi stable RabbitMQ terbaru
+    (mengabaikan draft/pre-release). Mengembalikan dict berisi 'version', 'url',
+    dan 'published_at'. Melempar exception bila request gagal (mis. mesin yang
+    menjalankan tool ini tidak punya akses internet ke api.github.com).
+    """
+    resp = requests.get(
+        GITHUB_RELEASES_API,
+        timeout=timeout,
+        headers={"Accept": "application/vnd.github+json"},
+        params={"per_page": 30},
+    )
+    resp.raise_for_status()
+    releases = resp.json()
+    stable = [r for r in releases if not r.get("draft") and not r.get("prerelease") and r.get("tag_name")]
+    if not stable:
+        raise ValueError("Tidak ada release stable ditemukan pada response GitHub API.")
+    stable.sort(key=lambda r: _parse_version_tuple(r["tag_name"]), reverse=True)
+    latest = stable[0]
+    return {
+        "version": latest["tag_name"].lstrip("vV"),
+        "url": latest.get("html_url", "https://github.com/rabbitmq/rabbitmq-server/releases"),
+        "published_at": latest.get("published_at", "unknown"),
+    }
+
+
 class RabbitMQAuditor:
-    def __init__(self, host, port, user, password, use_tls, verify_tls, timeout=10):
+    def __init__(self, host, port, user, password, use_tls, verify_tls, timeout=10, check_latest=False):
         scheme = "https" if use_tls else "http"
         self.base_url = f"{scheme}://{host}:{port}/api"
         self.auth = HTTPBasicAuth(user, password)
         self.verify_tls = verify_tls
         self.timeout = timeout
+        self.check_latest = check_latest
         self.results = []
         self._cache = {}
 
@@ -309,10 +385,54 @@ class RabbitMQAuditor:
         overview = self._get("/overview")
         rmq_version = overview.get("rabbitmq_version") or overview.get("product_version", "unknown")
         erlang_version = overview.get("erlang_version", "unknown")
-        self.add("7.1", "Versi RabbitMQ & Erlang tercatat untuk verifikasi CVE", "Patch Management", STATUS_MANUAL,
-                  f"RabbitMQ version: {rmq_version}; Erlang version: {erlang_version}.",
-                  "Bandingkan versi ini dengan advisory terbaru di rabbitmq.com/docs/upgrade dan "
-                  "Erlang/OTP security advisories, lalu update bila ada CVE yang relevan.")
+
+        if not self.check_latest:
+            self.add(
+                "7.1", "Versi RabbitMQ & Erlang tercatat untuk verifikasi CVE", "Patch Management", STATUS_MANUAL,
+                f"RabbitMQ version: {rmq_version}; Erlang version: {erlang_version}.",
+                "Bandingkan versi ini dengan advisory terbaru di rabbitmq.com/docs/upgrade dan "
+                "Erlang/OTP security advisories, lalu update bila ada CVE yang relevan. Jalankan dengan "
+                "flag --check-latest untuk membandingkan otomatis ke rilis stable terbaru di GitHub.",
+            )
+            return
+
+        try:
+            latest = fetch_latest_rabbitmq_release(timeout=self.timeout)
+        except Exception as e:
+            self.add(
+                "7.1", "Versi RabbitMQ & Erlang tercatat untuk verifikasi CVE", "Patch Management", STATUS_MANUAL,
+                f"RabbitMQ version: {rmq_version}; Erlang version: {erlang_version}. "
+                f"Gagal mengecek versi terbaru secara online: {e}",
+                "Pastikan mesin yang menjalankan tool ini punya akses internet ke api.github.com, atau "
+                "bandingkan manual di https://github.com/rabbitmq/rabbitmq-server/releases dan cek status "
+                "dukungan tiap series di https://endoflife.date/rabbitmq.",
+            )
+            return
+
+        current_tuple = _parse_version_tuple(rmq_version)
+        latest_tuple = _parse_version_tuple(latest["version"])
+        published_date = (latest.get("published_at") or "unknown")[:10]
+
+        if current_tuple >= latest_tuple:
+            self.add(
+                "7.1", "Versi RabbitMQ & Erlang tercatat untuk verifikasi CVE", "Patch Management", STATUS_PASS,
+                f"RabbitMQ version: {rmq_version} (versi stable terbaru saat ini: {latest['version']}, "
+                f"rilis {published_date}). Erlang version: {erlang_version}.",
+                "Tetap pantau rilis mendatang secara berkala (mis. subscribe ke GitHub releases atau "
+                "security advisory RabbitMQ).",
+            )
+        else:
+            same_minor_series = current_tuple[:2] == latest_tuple[:2]
+            severity = STATUS_WARN if same_minor_series else STATUS_FAIL
+            gap_desc = "versi patch" if same_minor_series else "minor/major series"
+            self.add(
+                "7.1", "Versi RabbitMQ & Erlang tercatat untuk verifikasi CVE", "Patch Management", severity,
+                f"RabbitMQ version saat ini: {rmq_version}, tertinggal {gap_desc} dari versi stable terbaru "
+                f"{latest['version']} (rilis {published_date}). Erlang version: {erlang_version}.",
+                f"Rencanakan upgrade ke {latest['version']} atau minimal ke minor series terbaru yang masih "
+                f"mendapat community support — cek status dukungan tiap series di https://endoflife.date/rabbitmq "
+                f"sebelum memutuskan target upgrade. Detail rilis: {latest['url']}",
+            )
 
     # -- 8. Manual-only items (di luar kemampuan HTTP API) -------------------
 
@@ -481,27 +601,33 @@ def main():
     parser.add_argument("--output", help="Simpan hasil ke file (untuk format json/html)")
     parser.add_argument("--fail-on-fail", action="store_true",
                          help="Exit code 1 jika ada minimal satu FAIL (cocok untuk CI/CD)")
+    parser.add_argument("--check-latest", action="store_true",
+                         help="Bandingkan versi RabbitMQ broker dengan rilis stable terbaru di GitHub "
+                              "(butuh akses internet ke api.github.com dari mesin yang menjalankan tool ini)")
     args = parser.parse_args()
 
+    host, port, use_tls = normalize_host_port(args.host, args.port, args.use_tls)
+
     auditor = RabbitMQAuditor(
-        host=args.host,
-        port=args.port,
+        host=host,
+        port=port,
         user=args.user,
         password=args.password,
-        use_tls=args.use_tls,
+        use_tls=use_tls,
         verify_tls=not args.no_verify_tls,
+        check_latest=args.check_latest,
     )
 
     results = auditor.run_all()
 
     if args.format == "text":
-        print_text_report(results, args.host)
+        print_text_report(results, host)
         if args.output:
             with open(args.output, "w", encoding="utf-8") as f:
                 for r in results:
                     f.write(f"[{r.status}] {r.check_id} {r.title}\n  {r.detail}\n  {r.recommendation}\n\n")
     elif args.format == "json":
-        report = build_json_report(results, args.host)
+        report = build_json_report(results, host)
         text = json.dumps(report, indent=2, ensure_ascii=False)
         if args.output:
             with open(args.output, "w", encoding="utf-8") as f:
@@ -510,7 +636,7 @@ def main():
         else:
             print(text)
     elif args.format == "html":
-        html = build_html_report(results, args.host)
+        html = build_html_report(results, host)
         out = args.output or "rabbitmq_audit_report.html"
         with open(out, "w", encoding="utf-8") as f:
             f.write(html)
