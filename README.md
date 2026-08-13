@@ -23,6 +23,9 @@ status:
 
 ```bash
 pip install -r requirements.txt --break-system-packages
+
+python3 -m venv myenv
+source myenv/bin/activate
 ```
 
 ## Persiapan di Sisi RabbitMQ
